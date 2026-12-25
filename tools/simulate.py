@@ -75,6 +75,8 @@ class SimNetwork:
         self.signal = speech_like(seed) if signal is None else signal
         self.other = speech_like(seed + 99)
         self.second_path = second_path
+        self.on = True             # is the transmitter on the air (audio streams only)
+        self.audio_speed = 1.0     # audio streams run this many times faster than real time
         self.connections: list[str] = []
         self.commands: list[str] = []
         self.servers = []
@@ -145,6 +147,8 @@ class SimNetwork:
                 self.commands.append(m)
                 if m.startswith("SET mod=iq"):
                     break
+                if m.startswith("SET mod="):
+                    return await self._audio(ws, rx)
             rate = 12000 + (_stable(rx.name) % 100) / 100  # each receiver's own clock
             t0 = (time.time() + 18 - 315964800) % (7 * 86400) + (_stable(rx.name) % 997) / 997
             q = self.rng.normal(size=4000) * 0.5e-6
@@ -167,6 +171,20 @@ class SimNetwork:
                     await asyncio.sleep(0)
         return run
 
+    async def _audio(self, ws, rx: Rx) -> None:
+        """AGC-levelled USB audio, as a browser user would hear it."""
+        n = np.arange(len(self.signal))
+        tone = (self.signal * np.exp(2j * np.pi * 1500 * n / FS)).real
+        start = time.monotonic()
+        for b in range(10**9):
+            i = b * BLOCK % len(tone)
+            x, level = self.rng.normal(size=BLOCK) * 0.3, -110 + self.rng.normal() * 0.8
+            if self.on and rx.hears:
+                x, level = x * 0.2 + np.resize(tone[i:i + BLOCK], BLOCK), level + rx.snr_db
+            await ws.send(b"SND" + struct.pack("<BI", 0, b) + struct.pack(">H", int((level + 127) * 10))
+                          + np.clip(x * 6000, -32768, 32767).astype(">i2").tobytes())
+            await asyncio.sleep(max(0, start + (b + 1) * BLOCK / FS / self.audio_speed - time.monotonic()))
+
     def usb_recording(self, path: Path, seconds: int = 12) -> None:
         """What a detector tuned to the dial frequency in USB would have recorded."""
         n = seconds * FS
@@ -184,7 +202,7 @@ EUROPE = [Rx("Prague", 50.08, 14.44, 24), Rx("Hamburg", 53.55, 10.0, 22), Rx("Vi
           Rx("NoGPS", 51.0, 7.0, 20, status={"fixes_min": "0"}), Rx("Offline", 44.4, 26.1, status={"offline": "yes"})]
 
 
-async def demo(port: int, sky: bool, far: bool) -> None:
+async def demo(port: int, sky: bool, far: bool, watch: bool) -> None:
     import httpx
     import uvicorn
     from signal_detector.app import create_app
@@ -201,6 +219,14 @@ async def demo(port: int, sky: bool, far: bool) -> None:
     net.usb_recording(tmp / "rec.wav")
     origin = f"127.0.0.1:{net.receivers[0].port}"
     async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as c:
+        if watch:
+            net.on, net.audio_speed = False, 8
+            await c.post("/api/watches", json={"receiver_id": origin, "frequency_khz": 5000 if sky else 1600, "label": "Simulated"})
+            print(f"SIMULATION running on http://127.0.0.1:{port}/monitor, signal toggles every 15 s (data in {tmp})", flush=True)
+            while not task.done():
+                await asyncio.sleep(15)
+                net.on = not net.on
+            return
         await c.put("/api/monitors", json={"receiver_id": origin, "frequency_khz": 5000 if sky else 1600, "mode": "usb", "label": "Simulated"})
         await c.post("/api/events", data={"frequency_khz": 5000 if sky else 1600, "mode": "usb", "receiver_id": origin,
                                           "description": "Simulated transmission"}, files={"recording": (tmp / "rec.wav").open("rb")})
@@ -213,5 +239,6 @@ if __name__ == "__main__":
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     p.add_argument("--ground", action="store_true", help="ground-wave scenario on 1600 kHz instead of sky wave on 5000 kHz")
     p.add_argument("--far", action="store_true", help="transmitter far outside the receiver network: no location can be given")
+    p.add_argument("--watch", action="store_true", help="run the detector on a signal that comes and goes, at 8x speed")
     a = p.parse_args()
-    asyncio.run(demo(a.port, not a.ground, a.far))
+    asyncio.run(demo(a.port, not a.ground, a.far, a.watch))

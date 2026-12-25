@@ -1,10 +1,7 @@
-# Signal Detector: radio source geolocation
+# Signal Detector
 
-Estimates where an HF/MF/LF transmission comes from, using GPS-synchronised IQ from several public KiwiSDR receivers,
+Listens to chosen frequencies on public KiwiSDR receivers, records anomalies, and estimates where an HF/MF/LF transmission comes from, using GPS-synchronised IQ from several public KiwiSDR receivers,
 and shows the estimate with its uncertainty on a map.
-
-This repository currently contains the **geolocation engine and the monitoring maps** (sections 17 and 18 of the
-specification). The anomaly detector and recorder are not part of it; they deliver events through the API below.
 
 ## Run
 
@@ -19,12 +16,33 @@ Open http://127.0.0.1:8000. To see the workflow without touching real receivers:
 python -m tools.simulate
 ```
 
-(`--ground` for a ground-wave case, `--far` for a case where no location can be given.) Every page and Discord message
+(`--watch` runs the detector on a signal that comes and goes, `--ground` for a ground-wave case, `--far` for a case where no location can be given.) Every page and Discord message
 of a simulation is labelled as such.
 
 Tests: `pip install -r requirements-dev.txt && python -m pytest`
 
-## Connecting a detector
+## Detector
+
+Nothing is monitored until you add a watch (frequency, mode, receiver) on `/monitor`. A watch learns the normal state for
+60 s, then compares level (S-meter) and audio spectrum of the last few seconds with the past 10 minutes. It reports:
+
+| Type | Meaning |
+|---|---|
+| New signal | The level rose |
+| Signal disappeared | The level fell. Not geolocated, since there is nothing left to sample |
+| Signal changed | Similar level but a different spectrum, such as speech on a channel that normally buzzes |
+
+It reports *that* something changed. It does not identify stations, transcribe speech or decode modes.
+
+- Recording starts with 10 s of audio from before the detection and is written to disk continuously, so a crash leaves a
+  playable file. Geolocation starts while the recording is still running.
+- An anomaly lasting longer than 5 minutes becomes the new normal state. An anomaly that starts within 60 s of the
+  previous event of the same watch is not recorded.
+- One watch per receiver, 4 at a time. A watch never takes a receiver's last free channel and retries after 1, 5, 15 and
+  60 minutes when refused or disconnected. Please use receivers whose operators welcome long listening.
+- Thresholds are on `/settings`.
+
+## Connecting another detector
 
 ```bash
 curl -F frequency_khz=4625 -F mode=usb -F receiver_id=host.example:8073 -F recording=@event.wav http://127.0.0.1:8000/api/events
@@ -81,7 +99,7 @@ regions, never coordinates), or `UNAVAILABLE`.
   `kiwirecorder`. It works only where the operator permits it.
 - The client uses kiwirecorder's connection type, so it counts against the operator's limit for automated clients.
   Receivers with `ext_api=0`, TDoA or GPS timestamps disabled, a password, or no free channel are never sampled.
-- One calculation runs at a time, with one connection per receiver at a time and a 5 minute
+- One calculation runs at a time, with one geolocation connection per receiver at a time and a 5 minute
   cooldown. The only exception: if too few receivers heard the signal, those that did are sampled once more together with
   replacements.
 - The TDoA extension's hosted solver (`tdoa.kiwisdr.com`) has no documented API and is gated by a token, so it is **not**

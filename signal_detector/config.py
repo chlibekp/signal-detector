@@ -58,3 +58,16 @@ class GeoSettings(BaseModel):
         if self.preferred_receivers < self.min_receivers:
             raise ValueError("preferred_receivers must be >= min_receivers")
         return self
+
+
+class DetectorSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    threshold: float = Field(6, ge=2, le=50, description="Deviation from the learned normal state that counts as an anomaly. Lower is more sensitive")
+    confirm_s: int = Field(3, ge=1, le=30, description="The deviation must last this long")
+    warmup_s: int = Field(60, ge=20, le=900, description="Time to learn the normal state after connecting")
+    preroll_s: int = Field(10, ge=0, le=60, description="Audio kept from before the detection")
+    hang_s: int = Field(8, ge=2, le=120, description="Keep recording this long after the anomaly ends")
+    max_recording_s: int = Field(300, ge=20, le=3600, description="After this the new state is accepted as normal")
+    min_event_gap_s: int = Field(60, ge=0, le=86400, description="Minimum time between two events of one watch")
+    max_watches: int = Field(4, ge=1, le=20, description="Receivers listened to at the same time")

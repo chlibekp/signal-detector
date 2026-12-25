@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import GeoSettings
+from .config import DetectorSettings, GeoSettings
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS receivers (
@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, detected_at REAL NOT NULL, created_at REAL NOT NULL,
   frequency_khz REAL NOT NULL, mode TEXT NOT NULL, bandwidth_hz REAL,
   receiver_id TEXT, station TEXT, kind TEXT, description TEXT, score REAL,
-  recording_path TEXT, discord_message_id TEXT
+  recording_path TEXT, discord_message_id TEXT,
+  ended_at REAL, recording_state TEXT, watch_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS events_time ON events(detected_at);
 CREATE TABLE IF NOT EXISTS geolocations (
@@ -41,6 +42,10 @@ CREATE TABLE IF NOT EXISTS monitors (
   receiver_id TEXT, frequency_khz REAL, mode TEXT, label TEXT, updated_at REAL,
   PRIMARY KEY (receiver_id, frequency_khz)
 );
+CREATE TABLE IF NOT EXISTS watches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, receiver_id TEXT NOT NULL UNIQUE, frequency_khz REAL NOT NULL,
+  mode TEXT NOT NULL, label TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -55,6 +60,11 @@ class Database:
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.execute("PRAGMA foreign_keys=ON")
         self.c.executescript(SCHEMA)
+        have = {r["name"] for r in self.c.execute("PRAGMA table_info(events)")}
+        for col, type_ in (("ended_at", "REAL"), ("recording_state", "TEXT"), ("watch_id", "INTEGER")):
+            if col not in have:  # database from before the detector existed
+                self.c.execute(f"ALTER TABLE events ADD COLUMN {col} {type_}")
+        self.c.execute("UPDATE events SET recording_state='saved' WHERE recording_path IS NOT NULL AND recording_state IS NULL")
         self.c.commit()
 
     def close(self) -> None:
@@ -142,10 +152,32 @@ class Database:
 
     def fail_interrupted(self) -> None:
         with self.c:
+            # recordings are written with a valid header throughout, so a cut-off file is still playable
+            self.c.execute("UPDATE events SET recording_state='saved', ended_at=COALESCE(ended_at, detected_at) WHERE recording_state='recording'")
             self.c.execute(
                 "UPDATE geolocations SET calculation_status='failed', status='INSUFFICIENT_DATA', method='UNAVAILABLE', "
                 "finished_at=?, reasons=? WHERE calculation_status NOT IN ('complete','failed')",
                 (time.time(), json.dumps(["Interrupted by a service restart"])))
+
+    # watches
+    def watches(self) -> list[dict]:
+        return self._all("SELECT * FROM watches ORDER BY id")
+
+    def watch(self, id_: int) -> dict | None:
+        return self._one("SELECT * FROM watches WHERE id=?", (id_,))
+
+    def add_watch(self, receiver_id: str, frequency_khz: float, mode: str, label: str | None) -> dict:
+        with self.c:
+            cur = self.c.execute("INSERT INTO watches (receiver_id, frequency_khz, mode, label, created_at) VALUES (?,?,?,?,?)",
+                                 (receiver_id, frequency_khz, mode, label, time.time()))
+        return self.watch(cur.lastrowid)
+
+    def set_watch(self, id_: int, enabled: bool) -> None:
+        self._update("watches", id_, {"enabled": int(enabled)})
+
+    def delete_watch(self, id_: int) -> None:
+        with self.c:
+            self.c.execute("DELETE FROM watches WHERE id=?", (id_,))
 
     # monitors
     def heartbeat(self, receiver_id: str, frequency_khz: float, mode: str, label: str | None) -> None:
@@ -161,5 +193,15 @@ class Database:
         return GeoSettings(**json.loads(r["value"])) if r else GeoSettings()
 
     def save_geo_settings(self, s: GeoSettings) -> None:
+        self._save_settings("geo", s)
+
+    def detector_settings(self) -> DetectorSettings:
+        r = self._one("SELECT value FROM settings WHERE key='detector'")
+        return DetectorSettings(**json.loads(r["value"])) if r else DetectorSettings()
+
+    def save_detector_settings(self, s: DetectorSettings) -> None:
+        self._save_settings("detector", s)
+
+    def _save_settings(self, key: str, s) -> None:
         with self.c:
-            self.c.execute("INSERT OR REPLACE INTO settings VALUES ('geo',?)", (s.model_dump_json(),))
+            self.c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, s.model_dump_json()))

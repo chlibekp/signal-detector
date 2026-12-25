@@ -1,4 +1,4 @@
-import {$, el, fill, get, shell, live, makeMap, receiverLayer, geoLine, khz, utc, rows, STATUS, COLOR, config} from './common.js';
+import {$, KIND, el, fill, get, shell, live, makeMap, receiverLayer, geoLine, khz, utc, rows, STATUS, COLOR, config} from './common.js';
 await shell('overview');
 const map = await makeMap('map', [30, 10], 2);
 let receivers = [], events = [], geos = [], monitors = [];
@@ -48,7 +48,7 @@ function panels() {
   for (const g of geos) if (!latest.has(g.event_id)) latest.set(g.event_id, g);
   fill($('events'), events.length ? events.slice(0, 40).map(e => {
     const [cls, text] = geoLine(latest.get(e.id));
-    return el('a', {class: 'item', href: '/events/' + e.id}, el('div', {class: 'row'}, el('b', {}, khz(e.frequency_khz)), el('span', {class: 'sub'}, utc(e.detected_at))), el('div', {class: 'status ' + cls}, text));
+    return el('a', {class: 'item', href: '/events/' + e.id}, el('div', {class: 'row'}, el('b', {}, khz(e.frequency_khz)), el('span', {class: 'sub'}, utc(e.detected_at))), el('div', {}, KIND[e.kind] || e.kind), el('div', {class: 'status ' + cls}, text));
   }) : el('div', {class: 'empty'}, 'No anomalies recorded yet.'));
 }
 async function load() {

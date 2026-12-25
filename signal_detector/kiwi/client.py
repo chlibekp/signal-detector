@@ -13,6 +13,7 @@ import json
 import socket
 import struct
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -116,23 +117,27 @@ async def fetch_status(rx: dict, allow_private: bool = False, timeout: float = 8
     return dict(line.split("=", 1) for line in r.text.splitlines() if "=" in line)
 
 
-def check_status(st: dict, rx: dict, min_fixes: int) -> dict:
-    """Raise KiwiError if the operator's configuration or the GPS state rules this receiver out."""
+def check_listen(st: dict, spare: int = 0) -> None:
+    """Rules for any automated connection. `spare`: channels that must stay free for other users."""
     if st.get("offline") == "yes":
         raise KiwiError("offline")
     if st.get("auth") == "password":
         raise KiwiError("requires a password")
-    ext_api, tdoa_ch = num(st.get("ext_api")), num(st.get("tdoa_ch"), int, -1)
-    if ext_api is None or ext_api <= 0:
+    if num(st.get("ext_api"), int, 0) <= 0:
         raise KiwiError("operator does not allow non-browser clients (ext_api)")
-    if tdoa_ch <= 0:
+    if num(st.get("users"), int, 0) + spare >= num(st.get("users_max"), int, 0):
+        raise KiwiError("not enough free channels" if spare else "all channels in use")
+
+
+def check_status(st: dict, rx: dict, min_fixes: int) -> dict:
+    """Raise KiwiError if the operator's configuration or the GPS state rules this receiver out."""
+    check_listen(st)
+    if num(st.get("tdoa_ch"), int, -1) <= 0:
         raise KiwiError("operator has TDoA channels or GPS timestamps disabled")
     fixes = num(st.get("fixes_min"), int, 0)
     if fixes < min_fixes:
         raise KiwiError(f"insufficient GPS quality ({fixes} fixes/min)")
     users, users_max = num(st.get("users"), int, 0), num(st.get("users_max"), int, 0)
-    if users >= users_max:
-        raise KiwiError("all channels in use")
     coords = parse_coords(st.get("gps"))
     if not coords:
         raise KiwiError("no valid coordinates")
@@ -145,19 +150,17 @@ _BADP = {"1": "password required or no open channel", "5": "multiple connections
          "6": "database update in progress"}
 
 
-async def capture_iq(rx: dict, center_khz: float, half_bw_hz: int, seconds: float, max_age_s: int,
-                     allow_private: bool = False) -> IQCapture:
-    """Record `seconds` of GPS-stamped IQ. The caller applies the overall timeout; cancellation closes the socket."""
+async def _sound(rx: dict, commands: list[str], allow_private: bool):
+    """Open /SND, send `commands` once the receiver is ready and yield (sample_rate, SND body). Close it with aclosing()."""
     ip = await resolve(rx["host"], rx["port"], allow_private)
     uri = f"ws://{rx['host']}:{rx['port']}/{next(_ids) & 0xFFFFFFFF}/SND"
-    started, rate, last_ka = time.time(), None, 0.0
-    gps, lens, seqs, chunks, smeter = [], [], [], [], []
-    lat, lon, got = rx["lat"], rx["lon"], 0
+    lat, lon, rate, last_ka = rx["lat"], rx["lon"], None, 0.0
     try:
         async with connect(uri, host=ip, port=rx["port"], compression=None, max_size=2**20, open_timeout=10,
                            close_timeout=2, ping_interval=None, proxy=None, user_agent_header=USER_AGENT) as ws:
             await ws.send("SET auth t=kiwi p=")
-            async for m in ws:
+            while True:
+                m = await asyncio.wait_for(ws.recv(), 20)
                 if isinstance(m, str):
                     m = m.encode()
                 tag, body = m[:3], m[3:]
@@ -183,39 +186,67 @@ async def capture_iq(rx: dict, center_khz: float, half_bw_hz: int, seconds: floa
                             await ws.send(f"SET AR OK in={int(float(v))} out=44100")
                         if k == "sample_rate":
                             rate = float(v)
-                            for cmd in ("SET squelch=0 max=0", f"SET ident_user={IDENT}",
-                                        f"SET mod=iq low_cut={-half_bw_hz} high_cut={half_bw_hz} freq={center_khz:.3f}",
+                            for cmd in ("SET squelch=0 max=0", f"SET ident_user={IDENT}", *commands,
                                         "SET agc=1 hang=0 thresh=-100 slope=6 decay=1000 manGain=50",
                                         "SET compression=0", "SET keepalive"):
                                 await ws.send(cmd)
-                elif tag == b"SND" and rate and len(body) > 17:
-                    flags, seq = struct.unpack_from("<BI", body)
-                    if not flags & 0x08:  # mono block queued before the switch to IQ mode
-                        continue
-                    age, _, sec, ns = struct.unpack_from("<BBII", body, 7)
-                    d = np.frombuffer(body, ">i2", (len(body) - 17) // 2, 17).astype(np.float32)
-                    n = len(d) // 2
-                    # the first stereo blocks are left over from the previous user / unsettled filter
-                    if len(gps) or got >= 3:
-                        gps.append((sec + ns * 1e-9, age))
-                        lens.append(n)
-                        seqs.append(seq)
-                        chunks.append(d[0:2 * n:2] + 1j * d[1:2 * n:2])
-                        smeter.append(0.1 * struct.unpack_from(">H", body, 5)[0] - 127)
-                        if len(gps) == 1 and age > max_age_s:
-                            raise KiwiError("no recent GPS timestamps")
-                    got += 1
-                    if sum(lens) >= seconds * rate:
-                        break
+                elif tag == b"SND" and rate and len(body) > 7:
                     if time.time() - last_ka > 1:
                         await ws.send("SET keepalive")
                         last_ka = time.time()
+                    yield rate, body
     except (OSError, ConnectionClosed, WebSocketException, TimeoutError) as e:
         raise KiwiError(f"connection failed ({type(e).__name__})") from None
-    if sum(lens) < 0.5 * seconds * (rate or 12000):
-        raise KiwiError("receiver closed the connection before enough samples arrived")
-    ages = np.array(gps)[:, 1]
-    if np.median(ages) > max_age_s:
+
+
+def _rssi(body: bytes) -> float:
+    return 0.1 * struct.unpack_from(">H", body, 5)[0] - 127
+
+
+async def capture_iq(rx: dict, center_khz: float, half_bw_hz: int, seconds: float, max_age_s: int,
+                     allow_private: bool = False) -> IQCapture:
+    """Record `seconds` of GPS-stamped IQ. The caller applies the overall timeout; cancellation closes the socket."""
+    started, rate = time.time(), 12000.0
+    gps, lens, seqs, chunks, smeter, got = [], [], [], [], [], 0
+    mod = f"SET mod=iq low_cut={-half_bw_hz} high_cut={half_bw_hz} freq={center_khz:.3f}"
+    async with aclosing(_sound(rx, [mod], allow_private)) as stream:
+        async for rate, body in stream:
+            flags, seq = struct.unpack_from("<BI", body)
+            if not flags & 0x08 or len(body) <= 17:  # mono block queued before the switch to IQ mode
+                continue
+            got += 1
+            if got <= 3:  # left over from the previous user / unsettled filter
+                continue
+            age, _, sec, ns = struct.unpack_from("<BBII", body, 7)
+            if not gps and age > max_age_s:
+                raise KiwiError("no recent GPS timestamps")
+            d = np.frombuffer(body, ">i2", (len(body) - 17) // 2, 17).astype(np.float32)
+            n = len(d) // 2
+            gps.append((sec + ns * 1e-9, age))
+            lens.append(n)
+            seqs.append(seq)
+            chunks.append(d[0:2 * n:2] + 1j * d[1:2 * n:2])
+            smeter.append(_rssi(body))
+            if sum(lens) >= seconds * rate:
+                break
+    if np.median(np.array(gps)[:, 1]) > max_age_s:
         raise KiwiError("no recent GPS timestamps")
-    return IQCapture(rx["id"], lat, lon, center_khz, rate, np.array(gps), np.array(lens), np.array(seqs),
+    return IQCapture(rx["id"], rx["lat"], rx["lon"], center_khz, rate, np.array(gps), np.array(lens), np.array(seqs),
                      np.concatenate(chunks).astype(np.complex64), float(np.median(smeter)), started)
+
+
+# mode -> (low cut, high cut, tuning offset [Hz])
+PASSBAND = {"usb": (300, 2700, 0), "lsb": (-2700, -300, 0), "am": (-4500, 4500, 0), "nbfm": (-6000, 6000, 0), "cw": (300, 700, -500)}
+
+
+async def stream_audio(rx: dict, freq_khz: float, mode: str, allow_private: bool = False):
+    """Yield (sample_rate, int16 samples, RSSI in dBm) until the receiver ends the connection (raises KiwiError)."""
+    lo, hi, off = PASSBAND[mode]
+    seen = 0
+    async with aclosing(_sound(rx, [f"SET mod={mode} low_cut={lo} high_cut={hi} freq={freq_khz + off / 1000:.3f}"], allow_private)) as stream:
+        async for rate, body in stream:
+            if struct.unpack_from("<B", body)[0] & 0x18:  # stereo or compressed block queued before our settings took effect
+                continue
+            seen += 1
+            if seen > 3:
+                yield rate, np.frombuffer(body, ">i2", (len(body) - 7) // 2, 7).astype("<i2"), _rssi(body)

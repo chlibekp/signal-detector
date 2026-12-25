@@ -1,7 +1,8 @@
-import {$, el, fill, get, send, shell, live, makeMap, receiverLayer, geoLayer, geoPanel, geoLine, khz, utc, rows, done} from './common.js';
+import {$, KIND, el, fill, get, send, shell, live, makeMap, receiverLayer, geoLayer, geoPanel, geoLine, khz, utc, rows, done} from './common.js';
 await shell('');
 const id = +location.pathname.split('/').pop(), root = $('root');
 let ev, receivers = [], shown = null, map, layers = [];
+const audio = el('div');
 const panel = el('div'), hist = el('div'), detail = el('div'), actions = el('div'), manual = el('div'), msg = el('p', {class: 'sub', role: 'status'});
 
 try { [ev, receivers] = await Promise.all([get('/api/events/' + id), get('/api/receivers')]); }
@@ -10,9 +11,9 @@ document.title = `${khz(ev.frequency_khz)}, event ${id}`;
 fill(root,
   el('h1', {class: 'title'}, `${khz(ev.frequency_khz)} ${ev.mode.toUpperCase()}`),
   el('div', {class: 'sub'}, `Event ${id}, detected ${utc(ev.detected_at)}` + (ev.receiver ? ` at ${ev.receiver.name}` : '')),
-  ev.description && el('p', {}, ev.description),
+  el('p', {}, [KIND[ev.kind] || ev.kind, ev.description].filter(Boolean).join('. ')),
   el('div', {class: 'card', style: 'margin-top:16px'}, el('h2', {}, 'Recording'),
-    ev.has_recording ? el('audio', {controls: true, preload: 'metadata', src: `/api/events/${id}/recording`}) : el('p', {class: 'sub'}, 'No recording was supplied with this event.')),
+    audio),
   el('div', {class: 'cols'}, el('div', {class: 'card'}, el('h2', {}, 'Transmitter geolocation'), panel, actions, msg),
     el('div', {class: 'card'}, el('div', {class: 'map'}, el('div', {id: 'map'})))),
   manual, detail, el('div', {class: 'card'}, el('h2', {}, 'Calculation history'), hist));
@@ -23,7 +24,14 @@ const table = (head, body) => el('div', {class: 'scroll'}, el('table', {}, el('t
   el('tbody', {}, body.map(r => el('tr', {}, r.map((c, i) => el('td', {class: head[i][1] && 'n'}, c ?? '')))))));
 const run = f => async () => { msg.textContent = ''; try { await f(); await reload(true); } catch (e) { msg.textContent = e.message; } };
 
+let audioState;
+function drawAudio() {
+  if (audioState === (audioState = ev.recording_state || 'none')) return;  // do not restart playback on every update
+  fill(audio, ev.recording_state === 'recording' ? el('p', {class: 'status running'}, 'Recording in progress') :
+    ev.has_recording ? el('audio', {controls: true, preload: 'metadata', src: `/api/events/${id}/recording`}) : el('p', {class: 'sub'}, 'No recording was supplied with this event.'));
+}
 function draw() {
+  drawAudio();
   const g = ev.geolocations.find(x => x.id === shown) || ev.geolocations[0], busy = ev.geolocations.some(x => !done(x));
   fill(panel, geoPanel(ev, g));
   fill(actions, el('div', {style: 'display:flex;gap:8px;flex-wrap:wrap;margin-top:14px'},
@@ -56,5 +64,5 @@ function draw() {
       el('label', {}, 'Latitude', f.lat), el('label', {}, 'Longitude', f.lon), el('label', {}, 'Uncertainty (km)', f.uncertainty_km), el('button', {class: 'act'}, 'Save manual result'))));
 }
 async function reload(latest) { ev = await get('/api/events/' + id); if (latest) shown = null; draw(); }
-live({geolocation: g => g.event_id === id && reload()}, reload);
+live({event_update: e => e.id === id && reload(), geolocation: g => g.event_id === id && reload()}, reload);
 draw();

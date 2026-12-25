@@ -24,6 +24,7 @@ class GeolocationEngine:
     def __init__(self, cfg: AppConfig, db: Database, broadcast: Broadcast, on_result: Callable[[dict, dict], Awaitable[None]]):
         self.cfg, self.db, self.broadcast, self.on_result = cfg, db, broadcast, on_result
         self.queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        self.monitored: Callable[[], set[str]] = set
         self._task: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -115,7 +116,8 @@ class GeolocationEngine:
 
         caps: list[IQCapture] = []
         result: dict | None = None
-        tried: set[str] = set()
+        # a monitor already occupies one automated-client channel there; use a second only if the operator allows two
+        tried: set[str] = {i for i in self.monitored() if i in rx and (rx[i]["ext_api"] or 0) < 2}
         # A second round replaces receivers that failed or did not hear the signal.
         for round_ in (1, 2):
             matched = result["receiver_ids"] if result else []
