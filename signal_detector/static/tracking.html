@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Radio source tracking</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+</head>
+<body>
+<main class="station">
+<section class="side" aria-label="Events"><div class="block"><h2>Radio source tracking</h2><div class="sub">Select an event to see its calculation.</div></div><div id="list"></div></section>
+<section class="map"><div id="map"></div><div class="legend">
+<div><span class="dot" style="background:var(--green)"></span>Available KiwiSDR</div>
+<div><span class="dot" style="background:var(--yellow)"></span>Collecting data</div>
+<div><span class="dot" style="background:var(--blue)"></span>Used in TDoA</div>
+<div><span class="dot" style="background:var(--grey)"></span>Offline receiver</div>
+<div><span class="dot ring" style="border-color:var(--red)"></span>Estimated transmitter location</div>
+<div><span class="dot ring" style="border-color:var(--orange)"></span>Uncertain or alternative area</div>
+</div></section>
+<section class="side" aria-label="Transmitter geolocation"><div class="block"><h2>Transmitter geolocation</h2><div id="panel" aria-live="polite"></div></div><div id="extra"></div></section>
+</main>
+<script type="module" src="/static/tracking.js"></script>
+</body>
+</html>
