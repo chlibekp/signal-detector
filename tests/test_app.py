@@ -1,5 +1,8 @@
+import asyncio
 import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import numpy as np
@@ -10,7 +13,7 @@ from signal_detector.app import create_app
 from signal_detector.config import AppConfig, GeoSettings
 from signal_detector.discord import Discord
 from signal_detector.geo.geodesy import distance_km
-from signal_detector.kiwi.client import IQCapture, KiwiError, check_status, resolve
+from signal_detector.kiwi.client import IQCapture, KiwiError, check_status, fetch_status, resolve
 from signal_detector.kiwi.directory import parse_directory
 from tools.simulate import FS, Rx, SimNetwork, speech_like
 
@@ -227,3 +230,36 @@ def test_second_round_replaces_deaf_receivers(tmp_path):
         assert g["method"] == "TDOA" and len(names) >= 4 and not names & {"Lyon", "London", "Budapest"}
         assert max(h.net.connections.count(n) for n in heard.values()) <= 2
         assert not {"Closed", "NoGPS", "Offline"} & set(h.net.connections)
+
+
+def test_status_redirect_is_followed():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/status" and self.server.target:
+                self.send_response(307)
+                self.send_header("Location", self.server.target)
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"users_max=4\n")
+
+        def log_message(self, *a):
+            pass
+
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+    for server in servers:
+        server.target = None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    first, second = (s.server_address[1] for s in servers)
+    servers[0].target = f"http://127.0.0.1:{second}/status"
+    rx = {"url": f"http://127.0.0.1:{first}", "host": "127.0.0.1", "port": first}
+    try:
+        assert asyncio.run(fetch_status(rx, allow_private=True)) == {"users_max": "4"}
+        assert rx["port"] == second
+        servers[1].target = f"http://127.0.0.1:{second}/status"  # a loop
+        with pytest.raises(KiwiError, match="too many times"):
+            asyncio.run(fetch_status(rx, allow_private=True))
+    finally:
+        for server in servers:
+            server.shutdown()

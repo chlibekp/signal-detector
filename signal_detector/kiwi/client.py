@@ -27,6 +27,7 @@ from .directory import USER_AGENT, num, parse_coords
 
 IDENT = "signal-detector-TDoA"
 WEEK_S = 7 * 86400
+MAX_REDIRECTS = 5
 _ids = itertools.count(int(time.time()))
 
 
@@ -101,20 +102,37 @@ async def resolve(host: str, port: int, allow_private: bool) -> str:
 
 
 async def fetch_status(rx: dict, allow_private: bool = False, timeout: float = 8) -> dict:
-    """GET /status (key=value lines), the same request the TDoA extension makes before sampling."""
-    ip = await resolve(rx["host"], rx["port"], allow_private)
-    netloc = f"[{ip}]" if ":" in ip else ip
-    if rx["url"].startswith("https:"):
-        raise KiwiError("HTTPS receivers are not supported for sampling")
+    """GET /status (key=value lines), the same request the TDoA extension makes before sampling.
+
+    Redirects are followed, every hop with the same address check. The final scheme, host and port are written
+    back into `rx`, so that the websocket which comes next goes to the same place.
+    """
+    url = httpx.URL(f"{'https' if rx['url'].startswith('https:') else 'http'}://{rx['host']}:{rx['port']}/status")
     try:
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as c:
-            r = await c.get(f"http://{netloc}:{rx['port']}/status",
-                            headers={"Host": f"{rx['host']}:{rx['port']}", "User-Agent": USER_AGENT})
-    except httpx.HTTPError as e:
+            for _ in range(MAX_REDIRECTS + 1):
+                port = url.port or (443 if url.scheme == "https" else 80)
+                ip = await resolve(url.host, port, allow_private)
+                # connect to the checked address, but name the real host in the Host header and in TLS
+                r = await c.get(url.copy_with(host=ip), headers={"Host": url.netloc.decode(), "User-Agent": USER_AGENT},
+                                extensions={"sni_hostname": url.host})
+                location = r.headers.get("location")
+                if not (r.is_redirect and location):
+                    break
+                url = url.join(location)
+                if url.scheme not in ("http", "https"):
+                    raise KiwiError(f"status page redirects to an unsupported address: {location}")
+            else:
+                raise KiwiError(f"status page redirects too many times, last to {url}")
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
         raise KiwiError(f"status request failed ({type(e).__name__})") from None
     if r.status_code != 200:
         raise KiwiError(f"status page returned HTTP {r.status_code}")
-    return dict(line.split("=", 1) for line in r.text.splitlines() if "=" in line)
+    st = dict(line.split("=", 1) for line in r.text.splitlines() if "=" in line)
+    if "users_max" not in st:
+        raise KiwiError(f"no KiwiSDR status page at {url}")
+    rx.update(url=f"{url.scheme}://{url.netloc.decode()}", host=url.host, port=port)
+    return st
 
 
 def check_listen(st: dict, spare: int = 0) -> None:
@@ -153,7 +171,8 @@ _BADP = {"1": "password required or no open channel", "5": "multiple connections
 async def _sound(rx: dict, commands: list[str], allow_private: bool):
     """Open /SND, send `commands` once the receiver is ready and yield (sample_rate, SND body). Close it with aclosing()."""
     ip = await resolve(rx["host"], rx["port"], allow_private)
-    uri = f"ws://{rx['host']}:{rx['port']}/{next(_ids) & 0xFFFFFFFF}/SND"
+    scheme = "wss" if rx["url"].startswith("https:") else "ws"
+    uri = f"{scheme}://{rx['host']}:{rx['port']}/{next(_ids) & 0xFFFFFFFF}/SND"
     lat, lon, rate, last_ka = rx["lat"], rx["lon"], None, 0.0
     try:
         async with connect(uri, host=ip, port=rx["port"], compression=None, max_size=2**20, open_timeout=10,
