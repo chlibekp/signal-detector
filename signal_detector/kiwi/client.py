@@ -174,9 +174,11 @@ async def _sound(rx: dict, commands: list[str], allow_private: bool):
     scheme = "wss" if rx["url"].startswith("https:") else "ws"
     uri = f"{scheme}://{rx['host']}:{rx['port']}/{next(_ids) & 0xFFFFFFFF}/SND"
     lat, lon, rate, last_ka = rx["lat"], rx["lon"], None, 0.0
+    stage = "opening the websocket"
     try:
         async with connect(uri, host=ip, port=rx["port"], compression=None, max_size=2**20, open_timeout=10,
                            close_timeout=2, ping_interval=None, proxy=None, user_agent_header=USER_AGENT) as ws:
+            stage = "waiting for the receiver after login"
             await ws.send("SET auth t=kiwi p=")
             while True:
                 m = await asyncio.wait_for(ws.recv(), 20)
@@ -215,7 +217,7 @@ async def _sound(rx: dict, commands: list[str], allow_private: bool):
                         last_ka = time.time()
                     yield rate, body
     except (OSError, ConnectionClosed, WebSocketException, TimeoutError) as e:
-        raise KiwiError(f"connection failed ({type(e).__name__})") from None
+        raise KiwiError(f"connection failed ({type(e).__name__} while {stage}, {scheme}://{rx['host']}:{rx['port']} at {ip})") from None
 
 
 def _rssi(body: bytes) -> float:
