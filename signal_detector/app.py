@@ -293,6 +293,44 @@ def create_app(cfg: AppConfig | None = None, discord: Discord | None = None) -> 
         db.delete_watch(watch_id)
         monitor.sync()
 
+    @app.post("/api/watches/{watch_id}/locate", status_code=201, dependencies=write)
+    async def locate(watch_id: int):
+        w = db.watch(watch_id)
+        if not w:
+            raise HTTPException(404, "No such watch")
+        e = await monitor.snapshot(w)
+        if not e:
+            raise HTTPException(409, "The watch is not connected, so there is nothing to locate")
+        if not e["geolocation_id"]:  # automatic geolocation is switched off
+            geo = engine.submit(db.event(e["id"]), "manual")
+            await hub.broadcast("geolocation", summary(geo))
+        return {"event_id": e["id"]}
+
+    @app.websocket("/ws/listen/{watch_id}")
+    async def listen(sock: WebSocket, watch_id: int):
+        """Audio of a running watch: the sample rate as text once, then 16-bit mono PCM."""
+        await sock.accept()
+        q: asyncio.Queue = asyncio.Queue(maxsize=50)
+        monitor.listeners.setdefault(watch_id, set()).add(q)
+
+        async def pump():
+            sent_rate = None
+            while True:
+                rate, pcm = await q.get()
+                if rate != sent_rate:
+                    await sock.send_text(str(rate))
+                    sent_rate = rate
+                await sock.send_bytes(pcm)
+        task = asyncio.create_task(pump())
+        try:
+            while True:
+                await sock.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            task.cancel()
+            monitor.listeners[watch_id].discard(q)
+
     @app.get("/api/settings/detector")
     def detector_settings():
         return {"values": db.detector_settings().model_dump(), "schema": DetectorSettings.model_json_schema()["properties"]}

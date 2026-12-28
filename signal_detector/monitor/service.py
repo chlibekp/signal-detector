@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 SPARE_CHANNELS = 1     # a watch occupies a volunteer's receiver for hours: never take the last free channel
 RETRY_S = (60, 300, 900, 3600)
 STABLE_S = 600         # a connection that lasted this long resets the retry delay
+SNAPSHOT_S = 10        # audio kept so that a location can be asked for at any moment
 
 
 class Recording:
@@ -51,6 +52,8 @@ class MonitorService:
         self.states: dict[int, dict] = {}
         self.connected: dict[int, str] = {}
         self._started = False
+        self.recent: dict[int, tuple[float, deque]] = {}            # watch -> (sample rate, last blocks)
+        self.listeners: dict[int, set[asyncio.Queue]] = {}
 
     def start(self) -> None:
         self._started = True
@@ -115,6 +118,30 @@ class MonitorService:
             await self._state(w, "retrying", f"{reason[0].upper()}{reason[1:]}. Next attempt in {delay // 60} min")
             await asyncio.sleep(delay)
 
+    def _share(self, watch_id: int, rate: float, x: np.ndarray) -> None:
+        """Keep the last seconds and feed whoever listens in the browser. No extra receiver channel is used."""
+        _, blocks = self.recent.setdefault(watch_id, (rate, deque()))
+        blocks.append(x)
+        while sum(map(len, blocks)) - len(blocks[0]) >= SNAPSHOT_S * rate:
+            blocks.popleft()
+        for q in self.listeners.get(watch_id, ()):
+            if not q.full():  # a slow browser loses audio, the watch never waits for it
+                q.put_nowait((rate, x.tobytes()))
+
+    async def snapshot(self, w: dict) -> dict | None:
+        """Turn the last seconds of a connected watch into an event, on request."""
+        if w["id"] not in self.connected or w["id"] not in self.recent:
+            return None
+        rate, blocks = self.recent[w["id"]]
+        path = f"recordings/{int(time.time())}-{secrets.token_hex(6)}.wav"
+        rec = Recording(self.cfg.data_dir / path, rate)
+        rec.write(np.concatenate(blocks))
+        rec.close()
+        return await self.register(
+            detected_at=time.time(), frequency_khz=w["frequency_khz"], mode=w["mode"], receiver_id=self.connected[w["id"]],
+            station=w["label"], kind="manual", description="Location requested by hand", score=None,
+            recording_path=path, recording_state="saved", watch_id=w["id"])
+
     async def _listen(self, w: dict, rx: dict) -> None:
         cfg: DetectorSettings = self.db.detector_settings()
         det: Detector | None = None
@@ -137,6 +164,7 @@ class MonitorService:
                 async for rate, x, rssi in stream:
                     det = det or Detector(cfg, rate, 700 if w["mode"] == "cw" else 4400 if w["mode"] in ("am", "nbfm") else 2700)
                     clock += len(x)
+                    self._share(w["id"], rate, x)
                     if rec:
                         rec.write(x)
                     else:
@@ -170,6 +198,7 @@ class MonitorService:
                                           level_dbm=round(det.level, 1), score=round(det.score, 1), threshold=cfg.threshold)
         finally:
             self.connected.pop(w["id"], None)
+            self.recent.pop(w["id"], None)
             if rec and event_id is None:  # interrupted while registering
                 rec.close()
                 rec = None

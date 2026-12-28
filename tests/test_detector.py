@@ -150,3 +150,24 @@ def test_old_database_is_migrated(tmp_path):
     c.commit()
     c.close()
     assert Database(tmp_path / "x.db").event(1)["recording_state"] == "saved"
+
+
+def test_listen_and_locate(tmp_path):
+    net = SimNetwork(TX, stations())
+    net.on, net.audio_speed = False, 15
+    with Harness(tmp_path, net, auto_geolocation=False) as h:
+        c = h.client
+        s = c.get("/api/settings/detector").json()["values"]
+        c.put("/api/settings/detector", json={**s, "warmup_s": 20})
+        w = c.post("/api/watches", json={"receiver_id": f"127.0.0.1:{net.receivers[0].port}", "frequency_khz": 300}).json()
+        wait_for(lambda: c.get("/api/watches").json()[0]["status"]["state"] == "listening")
+        net.on = True
+        wait_for(lambda: c.get("/api/events").json())
+        with c.websocket_connect(f"/ws/listen/{w['id']}") as sock:
+            assert float(sock.receive_text()) > 0
+            assert sock.receive_bytes()
+        found = c.post(f"/api/watches/{w['id']}/locate").json()
+        e = c.get(f"/api/events/{found['event_id']}").json()
+        assert e["kind"] == "manual" and e["has_recording"] and e["geolocations"]
+        c.delete(f"/api/watches/{w['id']}")
+        assert c.post(f"/api/watches/{w['id']}/locate").status_code == 404

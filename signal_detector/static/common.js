@@ -1,7 +1,7 @@
 export const COLOR = {available:'#3fb65f', collecting:'#f2d13c', used:'#4a9dff', offline:'#6c7880', red:'#ff4d4f', orange:'#ff9430'};
 export const STATUS = {HIGH_CONFIDENCE:'High-confidence location', PROBABLE:'Probable location', APPROXIMATE:'Approximate location', INSUFFICIENT_DATA:'Insufficient data'};
 export const METHOD = {TDOA:'TDoA', TDOA_MANUAL:'TDoA, entered by hand', RSSI:'RSSI heuristic, no TDoA', PROPAGATION:'Propagation heuristic, no TDoA', UNAVAILABLE:'Unavailable'};
-export const KIND = {signal_start: 'New signal', signal_lost: 'Signal disappeared', pattern_change: 'Signal changed', anomaly: 'Anomaly'};
+export const KIND = {signal_start: 'New signal', signal_lost: 'Signal disappeared', pattern_change: 'Signal changed', anomaly: 'Anomaly', manual: 'Requested by hand'};
 export const done = g => g.calculation_status === 'complete' || g.calculation_status === 'failed';
 
 /** Element builder. Text is never parsed as HTML: receiver and station names come from third parties. */

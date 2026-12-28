@@ -20,6 +20,32 @@ $('form').addEventListener('submit', e => {
   })();
 });
 const cells = new Map();
+let playing = null;  // {id, ws, ctx}
+function stopAudio() {
+  if (!playing) return;
+  playing.ws.close(); playing.ctx.close(); playing = null;
+}
+function toggleAudio(id) {
+  const same = playing?.id === id;
+  stopAudio();
+  if (!same) {
+    const ctx = new AudioContext(), ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/listen/${id}`);
+    let rate = 12000, next = 0;
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = ({data}) => {
+      if (typeof data === 'string') { rate = +data; return; }
+      const pcm = new Int16Array(data), buf = ctx.createBuffer(1, pcm.length, rate), out = buf.getChannelData(0);
+      for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = buf; src.connect(ctx.destination);
+      if (next < ctx.currentTime || next > ctx.currentTime + 2) next = ctx.currentTime + .3;  // start over after a gap or a backlog
+      src.start(next); next += buf.duration;
+    };
+    playing = {id, ws, ctx};
+  }
+  draw();
+}
+const locate = id => act(async () => { location.href = '/events/' + (await send('POST', `/api/watches/${id}/locate`)).event_id; });
 function status(id, s) {
   const c = cells.get(id);
   if (!c) return;
@@ -36,7 +62,7 @@ function draw() {
     cells.set(w.id, c);
     return el('tr', {}, el('td', {}, el('b', {class: 'mono'}, khz(w.frequency_khz)), ` ${w.mode.toUpperCase()}`, w.label && el('div', {class: 'sub'}, w.label)),
       el('td', {}, receivers.find(r => r.id === w.receiver_id)?.name || w.receiver_id), el('td', {}, c.state), c.level, c.score,
-      el('td', {}, el('div', {style: 'display:flex;gap:6px'}, el('button', {class: 'act', onclick: act(() => send('PATCH', '/api/watches/' + w.id, {enabled: !w.enabled}))}, w.enabled ? 'Stop' : 'Start'),
+      el('td', {}, el('div', {style: 'display:flex;gap:6px'}, el('button', {class: 'act', onclick: () => toggleAudio(w.id)}, playing?.id === w.id ? 'Mute' : 'Listen'), el('button', {class: 'act', onclick: locate(w.id)}, 'Locate'), el('button', {class: 'act', onclick: act(() => send('PATCH', '/api/watches/' + w.id, {enabled: !w.enabled}))}, w.enabled ? 'Stop' : 'Start'),
         el('button', {class: 'act', onclick: act(() => confirm(`Remove the watch on ${khz(w.frequency_khz)}? Its recordings are kept.`) && send('DELETE', '/api/watches/' + w.id))}, 'Remove'))));
   });
   fill($('list'), el('div', {class: 'scroll'}, el('table', {}, el('thead', {}, el('tr', {}, ['Frequency', 'Receiver', 'State'].map(t => el('th', {}, t)), el('th', {class: 'n'}, 'Level'), el('th', {class: 'n'}, 'Deviation'), el('th', {}, ''))), el('tbody', {}, body))));
