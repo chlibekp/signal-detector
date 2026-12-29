@@ -38,8 +38,11 @@ It reports *that* something changed. It does not identify stations, transcribe s
   playable file. Geolocation starts while the recording is still running.
 - An anomaly lasting longer than 5 minutes becomes the new normal state. An anomaly that starts within 60 s of the
   previous event of the same watch is not recorded.
-- One watch per receiver, 4 at a time. A watch never takes a receiver's last free channel and retries after 1, 5, 15 and
-  60 minutes when refused or disconnected. Please use receivers whose operators welcome long listening.
+- Each watch listens on 3 receivers at once (`receivers_per_watch` on `/settings`): the chosen one and the nearest
+  suitable ones within 1500 km. A receiver that fails is replaced within seconds and is not retried for 1, 5, 15, then 60
+  minutes. An anomaly heard by several is recorded once; if the recording receiver drops, another carries on in a new
+  event. Any one receiver can trigger an event, so local interference at a backup also does.
+- One connection per receiver, 4 watches at a time. A watch never takes a receiver's last free channel. Please use receivers whose operators welcome long listening.
 - Thresholds are on `/settings`.
 
 ## Connecting another detector

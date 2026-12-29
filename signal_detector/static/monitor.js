@@ -49,16 +49,19 @@ const locate = id => act(async () => { location.href = '/events/' + (await send(
 function status(id, s) {
   const c = cells.get(id);
   if (!c) return;
-  c.state.className = 'status ' + (s.state === 'recording' ? 'APPROXIMATE' : s.state === 'learning' ? 'running' : '');
-  c.state.textContent = STATE[s.state] + (s.detail ? `: ${s.detail}` : '');
-  c.level.textContent = s.level_dbm == null ? '' : `${s.level_dbm.toFixed(0)} dBm`;
-  c.score.textContent = s.score == null ? '' : `${s.score.toFixed(1)} (limit ${s.threshold})`;
+  // one line per receiver, in the same order in all three columns
+  const list = s.receivers.length ? s.receivers : [s];
+  const cls = r => 'status ' + (r.state === 'recording' ? 'APPROXIMATE' : r.state === 'learning' ? 'running' : '');
+  fill(c.state, list.map(r => el('div', {class: cls(r)}, STATE[r.state] + (r.detail ? `: ${r.detail}` : ''),
+    r.receiver_id && el('div', {class: 'sub'}, r.name || r.receiver_id))));
+  fill(c.level, list.map(r => el('div', {}, r.level_dbm == null ? '\u00a0' : `${r.level_dbm.toFixed(0)} dBm`, r.receiver_id && el('div', {class: 'sub'}, '\u00a0'))));
+  fill(c.score, list.map(r => el('div', {}, r.score == null ? '\u00a0' : `${r.score.toFixed(1)} (limit ${r.threshold})`, r.receiver_id && el('div', {class: 'sub'}, '\u00a0'))));
 }
 function draw() {
   cells.clear();
   if (!watches.length) return fill($('list'), el('p', {class: 'sub'}, 'Nothing is being monitored. Add a watch below.'));
   const body = watches.map(w => {
-    const c = {state: el('span'), level: el('td', {class: 'n'}), score: el('td', {class: 'n'})};
+    const c = {state: el('div'), level: el('td', {class: 'n'}), score: el('td', {class: 'n'})};
     cells.set(w.id, c);
     return el('tr', {}, el('td', {}, el('b', {class: 'mono'}, khz(w.frequency_khz)), ` ${w.mode.toUpperCase()}`, w.label && el('div', {class: 'sub'}, w.label)),
       el('td', {}, receivers.find(r => r.id === w.receiver_id)?.name || w.receiver_id), el('td', {}, c.state), c.level, c.score,

@@ -70,4 +70,5 @@ class DetectorSettings(BaseModel):
     hang_s: int = Field(8, ge=2, le=120, description="Keep recording this long after the anomaly ends")
     max_recording_s: int = Field(300, ge=20, le=3600, description="After this the new state is accepted as normal")
     min_event_gap_s: int = Field(60, ge=0, le=86400, description="Minimum time between two events of one watch")
-    max_watches: int = Field(4, ge=1, le=20, description="Receivers listened to at the same time")
+    max_watches: int = Field(4, ge=1, le=20, description="Watches running at the same time")
+    receivers_per_watch: int = Field(3, ge=1, le=5, description="Receivers each watch listens to at once, so that it survives one failing")

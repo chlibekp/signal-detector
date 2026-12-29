@@ -171,3 +171,29 @@ def test_listen_and_locate(tmp_path):
         assert e["kind"] == "manual" and e["has_recording"] and e["geolocations"]
         c.delete(f"/api/watches/{w['id']}")
         assert c.post(f"/api/watches/{w['id']}/locate").status_code == 404
+
+
+def test_watch_survives_a_dead_receiver_and_records_once(tmp_path):
+    net = SimNetwork(TX, stations())
+    net.on, net.audio_speed = False, 15
+    net.receivers[0].status = {"offline": "yes"}   # live status only: the directory still lists it
+    with Harness(tmp_path, net, auto_geolocation=False) as h:
+        c = h.client
+        h.app.state.db.replace_directory([{**r, "available": 1} for r in h.app.state.db.receivers()])
+        s = c.get("/api/settings/detector").json()["values"]
+        c.put("/api/settings/detector", json={**s, "warmup_s": 20, "hang_s": 3})
+        c.post("/api/watches", json={"receiver_id": f"127.0.0.1:{net.receivers[0].port}", "frequency_khz": 300})
+        listening = lambda: [r for r in c.get("/api/watches").json()[0]["status"]["receivers"] if r["state"] == "listening"]
+        wait_for(lambda: len(listening()) == 3)
+        assert len({r["receiver_id"] for r in listening()}) == 3
+        net.on = True
+        wait_for(lambda: c.get("/api/events").json())
+        time.sleep(1)
+        assert len(c.get("/api/events").json()) == 1
+        # losing the recording receiver: its recording is kept and another one carries on
+        first = c.get("/api/events").json()[0]
+        lost = [r.port for r in net.receivers].index(int(first["receiver_id"].rsplit(":", 1)[1]))
+        c.portal.call(net.servers[lost].close)
+        events = wait_for(lambda: len(e := c.get("/api/events").json()) == 2 and e)
+        assert events[0]["receiver_id"] != first["receiver_id"] and events[0]["recording_state"] == "recording"
+        assert events[1]["recording_state"] == "saved"
